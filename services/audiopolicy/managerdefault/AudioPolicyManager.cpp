@@ -1315,7 +1315,9 @@ sp<IOProfile> AudioPolicyManager::getSpatializerOutputProfile(
 {
     for (const auto& hwModule : mHwModules) {
         for (const auto& curProfile : hwModule->getOutputProfiles()) {
-            if (curProfile->getFlags() != AUDIO_OUTPUT_FLAG_SPATIALIZER) {
+            // Also accept spatializer outputs with extra flags: Scout's USB DAC spatializer on
+            // the MediaTek primary HAL is SPATIALIZER|DEEP_BUFFER.
+            if ((curProfile->getFlags() & AUDIO_OUTPUT_FLAG_SPATIALIZER) == 0) {
                 continue;
             }
             if (!devices.empty()) {
@@ -4213,11 +4215,15 @@ audio_io_handle_t AudioPolicyManager::selectOutputForMusicEffects()
     audio_io_handle_t output = AUDIO_IO_HANDLE_NONE;
     bool activeOnly = true;
 
+    const bool keepDapOffSpatializer =
+            property_get_bool("ro.vendor.audio.dolby_dap_headtracking", false);
+
     while (output == AUDIO_IO_HANDLE_NONE) {
         audio_io_handle_t outputOffloaded = AUDIO_IO_HANDLE_NONE;
         audio_io_handle_t outputSpatializer = AUDIO_IO_HANDLE_NONE;
         audio_io_handle_t outputDeepBuffer = AUDIO_IO_HANDLE_NONE;
         audio_io_handle_t outputPrimary = AUDIO_IO_HANDLE_NONE;
+        audio_io_handle_t outputNonSpatializer = AUDIO_IO_HANDLE_NONE;
 
         for (audio_io_handle_t outputLoop : outputs) {
             sp<SwAudioOutputDescriptor> desc = mOutputs.valueFor(outputLoop);
@@ -4230,9 +4236,12 @@ audio_io_handle_t AudioPolicyManager::selectOutputForMusicEffects()
                 outputOffloaded = outputLoop;
             }
             if ((desc->mFlags & AUDIO_OUTPUT_FLAG_SPATIALIZER) != 0) {
-                if (SpatializerHelper::isStereoSpatializationFeatureEnabled(devices.types())) {
+                if (!keepDapOffSpatializer &&
+                        SpatializerHelper::isStereoSpatializationFeatureEnabled(devices.types())) {
                     outputSpatializer = outputLoop;
                 }
+            } else if (outputNonSpatializer == AUDIO_IO_HANDLE_NONE) {
+                outputNonSpatializer = outputLoop;
             }
             if ((desc->mFlags & AUDIO_OUTPUT_FLAG_DEEP_BUFFER) != 0) {
                 outputDeepBuffer = outputLoop;
@@ -4249,6 +4258,8 @@ audio_io_handle_t AudioPolicyManager::selectOutputForMusicEffects()
             output = outputDeepBuffer;
         } else if (outputPrimary != AUDIO_IO_HANDLE_NONE) {
             output = outputPrimary;
+        } else if (keepDapOffSpatializer && outputNonSpatializer != AUDIO_IO_HANDLE_NONE) {
+            output = outputNonSpatializer;
         } else {
             output = *outputs.begin();
         }
@@ -7157,6 +7168,28 @@ status_t AudioPolicyManager::releaseSpatializerOutput(audio_io_handle_t output) 
     }
 
     if (!isOutputOnlyAvailableRouteToSomeDevice(mSpatializerOutput)) {
+        if (property_get_bool("ro.vendor.audio.scout_a2dp_spatializer_handoff", false)) {
+            const auto& devices = mSpatializerOutput->devices();
+            if (devices.size() == 1 && audio_is_a2dp_out_device(devices[0]->type())
+                    && mAvailableOutputDevices.contains(devices[0])) {
+                for (size_t i = 0; i < mOutputs.size(); ++i) {
+                    const auto& candidate = mOutputs.valueAt(i);
+                    if (!candidate->isDuplicated() && candidate->mFlags == AUDIO_OUTPUT_FLAG_NONE
+                            && candidate->getModuleHandle() == mSpatializerOutput->getModuleHandle()
+                            && candidate->devices() == devices) {
+                        // Closing the spatializer stream while the stereo A2DP mixer is still
+                        // alive tears down the shared MediaTek HAL A2DP session, and reopening
+                        // the mixer drops audio for several seconds. Keep the idle spatializer
+                        // output open in standby until A2DP disconnects or the output is reused.
+                        ALOGV("%s keeping spatializer output %d open for Scout A2DP %d",
+                              __func__, mSpatializerOutput->mIoHandle, candidate->mIoHandle);
+                        checkVirtualizerClientRoutes();
+                        return NO_ERROR;
+                    }
+                }
+            }
+        }
+
         ALOGV("%s closing spatializer output %d", __func__, mSpatializerOutput->mIoHandle);
         closeOutput(mSpatializerOutput->mIoHandle);
         //from now on mSpatializerOutput is null
@@ -9819,6 +9852,19 @@ sp<SwAudioOutputDescriptor> AudioPolicyManager::openOutputWithProfileAndDevice(
         audio_config_t config = AUDIO_CONFIG_INITIALIZER;
         profile->pickAudioProfile(
                 config.sample_rate, config.channel_mask, config.format);
+        // A shared USB mixer should start at the normal media rate when the
+        // device supports it. Explicit preferred mixer configs pass halConfig
+        // and retain the app's selected sample rate, format and channel mask.
+        constexpr uint32_t kUsbMixerRate = 48000;
+        if (audio_is_usb_out_device(deviceType) && flags == AUDIO_OUTPUT_FLAG_NONE
+                && std::any_of(profile->getAudioProfiles().begin(),
+                        profile->getAudioProfiles().end(), [&](const sp<AudioProfile>& candidate) {
+                    return candidate->isValid() && candidate->getFormat() == config.format
+                            && candidate->getChannels().count(config.channel_mask) != 0
+                            && candidate->getSampleRates().count(kUsbMixerRate) != 0;
+                })) {
+            config.sample_rate = kUsbMixerRate;
+        }
         config.offload_info.sample_rate = config.sample_rate;
         config.offload_info.channel_mask = config.channel_mask;
         config.offload_info.format = config.format;
