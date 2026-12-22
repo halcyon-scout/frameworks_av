@@ -22,11 +22,13 @@
 #include "Effects.h"
 
 #include "Client.h"
+#include "DapPoseForwarder.h"
 #include "EffectConfiguration.h"
 
 #include <afutils/FallibleLockGuard.h>
 #include <audio_utils/channels.h>
 #include <audio_utils/primitives.h>
+#include <cutils/properties.h>
 #include <media/AudioCommonTypes.h>
 #include <media/AudioContainers.h>
 #include <media/AudioDeviceTypeAddr.h>
@@ -915,6 +917,36 @@ status_t EffectModule::configure_l()
           callback->chain().promote().get(), mConfig.inputCfg.buffer.raw,
           mConfig.inputCfg.buffer.frameCount);
 
+    // Avoid reconfiguring Dolby DAP (libswdap.so) when moving between compatible stereo mixers:
+    // removeEffect_l() issues EFFECT_CMD_DISABLE (starting an asynchronous FADE_TO_BYPASS
+    // crossfade), and an immediate identical EFFECT_CMD_SET_CONFIG causes DlbBufferProvider
+    // to free/reallocate buffers concurrently or redundantly.
+    {
+        const bool isDap =
+                memcmp(&mDescriptor.uuid, &DapPoseForwarder::kDapUuid, sizeof(effect_uuid_t)) == 0;
+        const auto sameBufferConfig = [](const buffer_config_t& a, const buffer_config_t& b) {
+            return a.samplingRate == b.samplingRate
+                    && a.channels == b.channels
+                    && a.format == b.format
+                    && a.accessMode == b.accessMode
+                    && a.buffer.frameCount == b.buffer.frameCount;
+        };
+        if (isDap && mHasConfiguredConfig) {
+            effect_config_t candidate = mConfig;
+            if (!mSupportsFloat) {
+                candidate.inputCfg.format = AUDIO_FORMAT_PCM_16_BIT;
+                candidate.outputCfg.format = AUDIO_FORMAT_PCM_16_BIT;
+            }
+            if (sameBufferConfig(candidate.inputCfg, mLastConfiguredConfig.inputCfg)
+                    && sameBufferConfig(candidate.outputCfg, mLastConfiguredConfig.outputCfg)) {
+                mConfig.inputCfg.format = candidate.inputCfg.format;
+                mConfig.outputCfg.format = candidate.outputCfg.format;
+                status = NO_ERROR;
+                goto configured;
+            }
+        }
+    }
+
     status_t cmdStatus;
     size = sizeof(int);
     status = mEffectInterface->command(EFFECT_CMD_SET_CONFIG,
@@ -978,6 +1010,12 @@ status_t EffectModule::configure_l()
         }
     }
 
+    if (status == NO_ERROR) {
+        mHasConfiguredConfig = true;
+        mLastConfiguredConfig = mConfig;
+    }
+
+configured:
     if (status == NO_ERROR) {
         // Establish Buffer strategy
         setInBuffer(mInBuffer);
@@ -1143,6 +1181,7 @@ status_t EffectModule::stop_ll()
 // must be called with EffectChain::mutex() held
 void EffectModule::release_l(const std::string& from)
 {
+    mHasConfiguredConfig = false;
     if (mEffectInterface != 0) {
         removeEffectFromHal_l();
         // release effect engine
@@ -1245,6 +1284,18 @@ status_t EffectModule::command(int32_t cmdCode,
         android_errorWriteLog(0x534e4554, "30204301");
         return -EINVAL;
     }
+    int32_t parameter = -1;
+    if (cmdCode == EFFECT_CMD_SET_PARAM && param->psize == sizeof(parameter)
+            && DapPoseForwarder::enabled()) {
+        memcpy(&parameter, param->data, sizeof(parameter));
+        // Scout's bundled capability effect uses the pose as test gain. DAP owns pose rendering.
+        constexpr effect_uuid_t kDiagnosticSpatializer = {
+                0x58151b10, 0x6ae5, 0x11ed, 0xa1eb, {0x02, 0x42, 0xac, 0x12, 0x00, 0x02}};
+        if (parameter == SPATIALIZER_PARAM_HEAD_TO_STAGE && isEffect(kDiagnosticSpatializer)) {
+            reply->assign(std::min(static_cast<size_t>(maxReplySize), sizeof(int32_t)), 0);
+            return OK;
+        }
+    }
     uint32_t replySize = maxReplySize;
     reply->resize(replySize);
     status_t status = mEffectInterface->command(cmdCode,
@@ -1253,6 +1304,34 @@ status_t EffectModule::command(int32_t cmdCode,
                                                 &replySize,
                                                 reply->data());
     reply->resize(status == NO_ERROR ? replySize : 0);
+    if (parameter == DapPoseForwarder::kMode && param->vsize == sizeof(int32_t)
+            && isEffect(DapPoseForwarder::kDapUuid) && status == OK
+            && replySize == sizeof(int32_t)) {
+        int32_t result;
+        memcpy(&result, reply->data(), sizeof(result));
+        if (result == OK) {
+            int32_t mode;
+            memcpy(&mode, param->data + sizeof(parameter), sizeof(mode));
+            mDapHeadTrackingRequested = mode == 1;
+        }
+    }
+    // DAX selects its profile on the global DAP. Dolby decoders take the same profile only through
+    // a Codec2 parameter, so publish the accepted DAX profile for CCodec to forward.
+    // DAX DolbyAudioEffect.setIntParam(): key 5, value {param id, count 1, value}.
+    if (cmdCode == EFFECT_CMD_SET_PARAM && status == OK && replySize == sizeof(int32_t)
+            && param->psize == sizeof(int32_t) && param->vsize == 3 * sizeof(int32_t)
+            && isEffect(DapPoseForwarder::kDapUuid)) {
+        constexpr int32_t kDaxSetIntParam = 5;
+        constexpr int32_t kDapParamProfile = 0x0A000000;
+        int32_t key, result, value[3];
+        memcpy(&key, param->data, sizeof(key));
+        memcpy(&result, reply->data(), sizeof(result));
+        memcpy(value, param->data + sizeof(key), sizeof(value));
+        if (key == kDaxSetIntParam && result == OK && value[0] == kDapParamProfile
+                && value[1] == 1) {
+            property_set("sys.audio.dolby.dax_profile", std::to_string(value[2]).c_str());
+        }
+    }
     if (cmdCode != EFFECT_CMD_GET_PARAM && status == NO_ERROR) {
         for (size_t i = 1; i < mHandles.size(); i++) {
             IAfEffectHandle *h = mHandles[i];
@@ -1262,6 +1341,43 @@ status_t EffectModule::command(int32_t cmdCode,
         }
     }
     return status;
+}
+
+bool EffectModule::dapHeadTrackingRequested() const {
+    audio_utils::lock_guard lock(mutex());
+    return mDapHeadTrackingRequested && isEnabled() && !mSuspended;
+}
+
+status_t EffectModule::sendDapHeadTrackingParameter(const sp<EffectCallbackInterface>& owner,
+        int32_t parameter, const void* value, uint32_t size) {
+    audio_utils::lock_guard lock(mutex());
+    const int32_t zero = 0;
+    const bool stopping = parameter == DapPoseForwarder::kEnable && size == sizeof(zero)
+            && memcmp(value, &zero, sizeof(zero)) == 0;
+    if (mState == DESTROYED || !mEffectInterface) return NO_INIT;
+    if (!stopping && (getCallback() != owner || !isEnabled()
+            || !mDapHeadTrackingRequested || mSuspended)) {
+        return INVALID_OPERATION;
+    }
+
+    // The parameter ID is already four-byte aligned. Use the HAL directly to avoid relaying
+    // every sensor update to effect clients and preserve the DaxService control handle.
+    struct {
+        int32_t status;
+        uint32_t psize;
+        uint32_t vsize;
+        int32_t id;
+        uint8_t data[3 * sizeof(float)];
+    } command{0, sizeof(parameter), size, parameter, {}};
+    static_assert(offsetof(decltype(command), id) == sizeof(effect_param_t));
+    if (size > sizeof(command.data)) return BAD_VALUE;
+    memcpy(command.data, value, size);
+    int32_t result = NO_INIT;
+    uint32_t replySize = sizeof(result);
+    const status_t status = mEffectInterface->command(EFFECT_CMD_SET_PARAM,
+            offsetof(decltype(command), data) + size, &command, &replySize, &result);
+    if (status != OK) return status;
+    return replySize == sizeof(result) ? result : BAD_VALUE;
 }
 
 bool EffectModule::isProcessEnabled() const
